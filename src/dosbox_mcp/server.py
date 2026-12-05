@@ -415,7 +415,11 @@ def dosbox_profiles(profile: str | None = None) -> dict[str, Any]:
         "really up and drivable.  On Linux, isolated=true puts the emulator on "
         "its own Xvfb display -- entirely off the user's desktop, and the only "
         "way the emulator's own keyboard shortcuts can be used without taking "
-        "a keystroke from whatever the user is doing."
+        "a keystroke from whatever the user is doing.  headless=true runs with "
+        "no window and no sound device at all; the screen is then read through "
+        "the companion (dosbox_view_screen, dosbox_capture_video_snapshot) and "
+        "states are saved with dosbox_state, while window photographs and menu "
+        "commands are unavailable."
     ),
 )
 async def dosbox_launch(
@@ -430,6 +434,9 @@ async def dosbox_launch(
     working_directory: str | None = None,
     isolated: Annotated[
         bool, Field(description="Linux only: run on a private Xvfb display.")
+    ] = False,
+    headless: Annotated[
+        bool, Field(description="Run with no window and no audio device (SDL dummy drivers).")
     ] = False,
     state_directory: Annotated[
         str | None,
@@ -465,6 +472,7 @@ async def dosbox_launch(
         isolated=isolated,
         save_directory=state_path,
         companion_token=companion_token,
+        headless=headless,
     )
     session = registry.attach(process.pid, resolved)
     session.display = display
@@ -482,7 +490,7 @@ async def dosbox_launch(
             try:
                 session.locate(rescan=True)
                 return "attached"
-            except (SessionError, ProcessError) as error:
+            except (SessionError, ProcessError, dosguest.GuestError) as error:
                 last = str(error)
             time.sleep(2.0)
         return last
@@ -500,6 +508,7 @@ async def dosbox_launch(
             f"0x{session.ram_base:X}" if session.ram_base is not None else None
         ),
         "display": display.name if display is not None else None,
+        "headless": headless,
         "config": str(config_path),
         "captures_directory": str(emulator.captures_directory(config_path)),
         "raw_keyboard": session.raw_keyboard_supported(),
@@ -525,10 +534,16 @@ async def dosbox_attach(
     pid: Annotated[int, Field(description="DOSBox-X process id.")],
     profile: str | None = None,
     companion_token: Annotated[str | None, Field(description="Launch token for the optional protocol-v2 channel.")] = None,
+    state_directory: Annotated[
+        str | None,
+        Field(description="The -savedir the emulator was started with (slot 100), for dosbox_state."),
+    ] = None,
 ) -> dict[str, Any]:
     resolved = _resolve_profile(profile)
     session = registry.attach(pid, resolved)
     session.companion_token = companion_token
+    if state_directory:
+        session.state_directory = Path(state_directory).resolve()
     await asyncio.to_thread(session.locate, True)
     window = session.window()
     return {
@@ -719,12 +734,16 @@ async def dosbox_hold_keys(
         openWorldHint=True,
     ),
     description=(
-        "Click at a guest screen coordinate by writing the game's own mouse "
-        "state, the words its INT 33h handler normally fills in.  The host "
-        "pointer never moves.  The state is rewritten continuously for `duration` "
-        "because the game's handler keeps overwriting it; a single write usually "
-        "loses that race.  Beware: on 'click to continue' pages one click can "
-        "advance two pages -- send a key instead when paging through lists."
+        "Click at a guest screen coordinate; the host pointer never moves.  "
+        "via='driver' moves the emulator's own INT 33h mouse and presses its "
+        "buttons through the companion, which works for any game with no "
+        "profile; button=0 only moves the pointer.  via='game_words' writes "
+        "the game's own mouse state, the words its INT 33h handler fills in, "
+        "rewritten continuously for `duration` because the game's handler keeps "
+        "overwriting them.  'auto' uses the game's words when the profile names "
+        "them and the driver otherwise.  Beware: on 'click to continue' pages "
+        "one click can advance two pages -- send a key instead when paging "
+        "through lists."
     ),
 )
 async def dosbox_click(
@@ -732,16 +751,29 @@ async def dosbox_click(
     y: Annotated[int, Field(ge=0, description="Guest Y, 0 to screen height - 1.")],
     pid: int | None = None,
     duration_seconds: Annotated[float, Field(ge=0.01, le=5, description="How long to hold the click.")] = 0.5,
-    button: Annotated[int, Field(ge=1, le=3, description="1 left, 2 right, 3 both.")] = 1,
+    button: Annotated[int, Field(ge=0, le=7, description="Button mask: 1 left, 2 right, 4 middle; 0 moves only (driver).")] = 1,
+    via: Annotated[
+        Literal["auto", "driver", "game_words"],
+        Field(description="The emulator's mouse driver through the companion, or the game's own mouse words."),
+    ] = "auto",
+    space: Annotated[
+        Literal["screen", "driver"],
+        Field(description="Driver only: screen pixels scaled onto the driver's range, or raw INT 33h coordinates."),
+    ] = "screen",
 ) -> dict[str, Any]:
     session = _session(pid)
+    if via == "driver" or (via == "auto" and not session.has_game_mouse_words()):
+        pointer = await asyncio.to_thread(session.click_driver, x, y, duration_seconds, button, space)
+        return {"pid": session.pid, "x": x, "y": y, "button": button, "via": "driver", "pointer": pointer}
+    if not 1 <= button <= 3:
+        raise SessionError("the game's mouse words take button 1, 2 or 3")
     if not (0 <= x < session.profile.screen_width and 0 <= y < session.profile.screen_height):
         raise SessionError(
             f"({x},{y}) is outside the {session.profile.screen_width}x"
             f"{session.profile.screen_height} guest screen"
         )
     writes = await asyncio.to_thread(session.click, x, y, duration_seconds, button)
-    return {"pid": session.pid, "x": x, "y": y, "button": button, "writes": writes}
+    return {"pid": session.pid, "x": x, "y": y, "button": button, "via": "game_words", "writes": writes}
 
 
 @mcp.tool(
@@ -757,7 +789,9 @@ async def dosbox_click(
         "button, such as an action sequence that only advances while a button is "
         "down.  Sparse writes lose to the game's own interrupt handler, so this "
         "busy-writes.  Give stop_when to release as soon as a memory field says "
-        "the sequence is over, instead of holding for the full time."
+        "the sequence is over, instead of holding for the full time.  With no "
+        "mouse words in the profile (or via='driver') the buttons are held in "
+        "the emulator's own mouse driver through the companion instead."
     ),
 )
 async def dosbox_hold_buttons(
@@ -772,6 +806,10 @@ async def dosbox_hold_buttons(
     stop_when_any_of: list[int] | None = None,
     stop_when_at_least: int | None = None,
     poll_seconds: Annotated[float, Field(ge=0.02, le=5)] = 0.25,
+    via: Annotated[
+        Literal["auto", "driver", "game_words"],
+        Field(description="The emulator's mouse driver through the companion, or the game's own mouse words."),
+    ] = "auto",
 ) -> dict[str, Any]:
     session = _session(pid)
     condition = None
@@ -786,10 +824,13 @@ async def dosbox_hold_buttons(
             None,
             stop_when_any_of,
         )
-    result = await asyncio.to_thread(session.hold, buttons, seconds, condition, poll_seconds)
+    driver = via == "driver" or (via == "auto" and not session.has_game_mouse_words())
+    hold = session.hold_driver if driver else session.hold
+    result = await asyncio.to_thread(hold, buttons, seconds, condition, poll_seconds)
     return {
         "pid": session.pid,
         "buttons": buttons,
+        "via": "driver" if driver else "game_words",
         "watched": condition.describe() if condition else None,
         **result,
     }
@@ -977,14 +1018,22 @@ async def dosbox_dump_segment(
     description=(
         "Block until a memory field satisfies a test, or the timeout runs out.  "
         "Use it to wait for a screen transition, an animation to finish, or a "
-        "state byte to settle, instead of guessing at sleeps.  Returns whether "
+        "state byte to settle, instead of guessing at sleeps.  With no segment "
+        "the field is in the profile's data segment; with segment=0x1234 it is "
+        "anywhere in the guest, no profile needed, and the emulator itself "
+        "checks it about once per emulated millisecond when its companion can, "
+        "so a value that holds only briefly is still caught.  Returns whether "
         "the test was satisfied and the last value seen -- it does not raise on "
         "timeout, so a caller can decide what a timeout means."
     ),
 )
 async def dosbox_wait_for(
-    offset: Annotated[int | str, Field(description="Data-segment offset or symbol name.")],
+    offset: Annotated[int | str, Field(description="Offset; a data-segment symbol name when no segment is given.")],
     pid: int | None = None,
+    segment: Annotated[
+        int | str | None,
+        Field(description="Guest segment; omit for the profile's data segment."),
+    ] = None,
     size: Annotated[int, Field(ge=1, le=4)] = 1,
     equals: int | None = None,
     not_equals: int | None = None,
@@ -995,6 +1044,19 @@ async def dosbox_wait_for(
     poll_seconds: Annotated[float, Field(ge=0.05, le=10)] = 0.5,
 ) -> dict[str, Any]:
     session = _session(pid)
+    where = _segment_number(segment)
+    if where is not None:
+        if all(test is None for test in (equals, not_equals, at_least, at_most, any_of)):
+            raise SessionError("give at least one test: equals, not_equals, at_least, at_most or any_of")
+        if size not in (1, 2, 4):
+            raise SessionError("size must be 1, 2 or 4 when waiting on a guest segment")
+        resolved = int(offset, 0) if isinstance(offset, str) else int(offset)
+        tests = {"equals": equals, "not_equals": not_equals, "at_least": at_least, "at_most": at_most}
+        waited = await asyncio.to_thread(
+            session.wait_physical, (where << 4) + resolved, size, tests,
+            tuple(any_of) if any_of else None, timeout_seconds, poll_seconds,
+        )
+        return {"pid": session.pid, "address": f"{where:04X}:{resolved:04X}", "size": size, **waited}
     condition = _condition(session, offset, size, equals, not_equals, at_least, at_most, any_of)
     result = await asyncio.to_thread(session.wait_for, condition, timeout_seconds, poll_seconds)
     return {"pid": session.pid, "condition": condition.describe(), **result}
@@ -1011,7 +1073,9 @@ async def dosbox_wait_for(
         openWorldHint=True,
     ),
     description=(
-        "Look at the emulator's screen.  Returns the current frame as an image, "
+        "Look at the emulator's screen.  Returns the current frame as an image: "
+        "read from video memory through the companion when the emulator has "
+        "one (exact, and the only way for a headless emulator), otherwise "
         "photographed from the window without activating it.  Use this to see "
         "where the game actually is between steps; use dosbox_capture_screen "
         "when the frame has to be exact and saved."
@@ -1022,6 +1086,18 @@ async def dosbox_view_screen(
     max_width: Annotated[int, Field(ge=160, le=1280, description="Downscale wider images to this.")] = 640,
 ) -> Image:
     session = _session(pid)
+    client = session.companion(required=False)
+    if client is not None and client.capabilities.get("video_snapshot"):
+
+        def read() -> bytes:
+            snapshot = client.request("video_snapshot", {"after_frames": 1, "max_bytes": 1024 * 1024})
+            try:
+                image = vga.companion_png(vga.decode_companion_snapshot(snapshot))
+            except vga.VgaError as failure:
+                raise SessionError(f"cannot draw this video mode: {failure}") from None
+            return downscale_png(image, max_width)
+
+        return Image(data=await asyncio.to_thread(read), format="png")
     window = _window_of(session)
 
     def shoot() -> bytes:
@@ -3045,6 +3121,39 @@ async def dosbox_companion_status(pid: int | None = None) -> dict[str, Any]:
         openWorldHint=True,
     ),
     description=(
+        "Save, load or list whole-machine save states by name, through the "
+        "companion and without the emulator's menu, so it works headless.  "
+        "States live in the session's state_directory as <name>.sav; saving "
+        "under an existing name replaces it.  A load answers once the first "
+        "frame of the restored machine has been presented (post_restore_frame); "
+        "a state whose display never resumes is re-armed once and then reported "
+        "with post_restore_frame false instead of hanging.  Without a name, "
+        "save and load use the working slot that dosbox_try_actions also uses."
+    ),
+)
+async def dosbox_state(
+    action: Literal["save", "load", "list"],
+    name: Annotated[
+        str | None,
+        Field(description="State name: letters, digits, '.', '_' or '-'."),
+    ] = None,
+    pid: int | None = None,
+) -> dict[str, Any]:
+    session = _session(pid)
+    if action == "list":
+        return {"pid": session.pid, "states": session.list_states()}
+    run = session.save_state if action == "save" else session.load_state
+    return {"pid": session.pid, "action": action, **await asyncio.to_thread(run, name)}
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=True,
+    ),
+    description=(
         "Run repeated idle and key trials from one acknowledged save state using "
         "VGA-frame timelines only. Captures raw video/DAC and selected memory at "
         "the same emulator events, applies joint channel ranking and validity "
@@ -3331,7 +3440,7 @@ async def dosbox_qualify_controls(
             "experiment_type": "controlled_input_qualification",
             "emulator": status.get("build", {}),
             "protocol": 2,
-            "mcp_version": "0.2.0",
+            "mcp_version": "0.3.0",
             "executable_sha256": experiment_bundle.sha256(executable.read_bytes()),
             "effective_config_sha256": experiment_bundle.sha256(config_path.read_bytes()) if config_path and config_path.is_file() else None,
             "profile_sha256": experiment_bundle.sha256(profile_path.read_bytes()) if profile_path.is_file() else None,

@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import struct
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -74,6 +75,61 @@ def read_message(stream: BinaryIO) -> dict[str, Any]:
     if size > MAX_MESSAGE_BYTES:
         raise CompanionError(f"companion frame declares {size} bytes; limit is {MAX_MESSAGE_BYTES}")
     return decode_message(header + _read_exact(stream, size))
+
+
+def _cancel_blocking_io(native_thread_id: int | None) -> None:
+    """Abort a synchronous named-pipe read another thread is blocked in."""
+    if os.name != "nt" or not native_thread_id:
+        return
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenThread(0x0001, False, native_thread_id)  # THREAD_TERMINATE
+    if handle:
+        kernel32.CancelSynchronousIo(handle)
+        kernel32.CloseHandle(handle)
+
+
+def exchange(stream: BinaryIO, data: bytes, timeout: float) -> dict[str, Any]:
+    """Send one framed request and read its response within ``timeout`` seconds.
+
+    A Windows named pipe opened as a file has no read timeout, so the exchange
+    runs on a worker thread whose blocking read is cancelled when time runs
+    out.  Dropping the connection is what tells the emulator to abandon the
+    request and release anything it holds.
+    """
+    if os.name != "nt":
+        try:
+            stream.write(data)
+            return read_message(stream)
+        except TimeoutError:
+            raise CompanionError(f"companion did not answer within {timeout:g}s") from None
+    outcome: dict[str, Any] = {}
+
+    def work() -> None:
+        outcome["thread"] = threading.get_native_id()
+        try:
+            stream.write(data)
+            outcome["response"] = read_message(stream)
+        except BaseException as failure:  # handed to the caller below
+            outcome["error"] = failure
+
+    worker = threading.Thread(target=work, name="dosbox-mcp-companion", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        _cancel_blocking_io(outcome.get("thread"))
+        worker.join(1.0)
+        raise CompanionError(
+            f"companion did not answer within {timeout:g}s; the request was abandoned "
+            "and the connection dropped so the emulator releases it"
+        )
+    if "error" in outcome:
+        failure = outcome["error"]
+        if isinstance(failure, CompanionError):
+            raise failure
+        raise CompanionError(f"companion connection failed: {failure}") from None
+    return outcome["response"]
 
 
 @dataclass(frozen=True)
@@ -145,8 +201,7 @@ class CompanionClient:
             "payload": payload or {},
         }
         with self._connect(timeout) as stream:
-            stream.write(encode_message(message))
-            response = read_message(stream)
+            response = exchange(stream, encode_message(message), timeout)
         if response.get("protocol") != PROTOCOL_VERSION:
             raise CompanionError(f"companion protocol {response.get('protocol')!r} is not supported; expected 2")
         if response.get("request_id") != request_id:
@@ -186,6 +241,60 @@ class CompanionClient:
             raise CompanionError("capability negotiation returned a non-object")
         self.capabilities = capabilities
         return result
+
+    def mouse(self, x: int | None = None, y: int | None = None, buttons: int | None = None) -> dict[str, Any]:
+        """Place the INT 33h pointer and set its buttons; ``None`` keeps a value.
+
+        Coordinates are the driver's own (what INT 33h function 3 returns).
+        The result is the pointer state afterwards, with the driver's range.
+        """
+        payload = {
+            name: int(value)
+            for name, value in (("x", x), ("y", y), ("buttons", buttons))
+            if value is not None
+        }
+        if any(value < 0 for value in payload.values()) or payload.get("buttons", 0) > 7:
+            raise CompanionError("mouse coordinates must be non-negative and buttons a 0..7 mask")
+        return self.request("mouse", payload)
+
+    def wait_memory(
+        self,
+        physical_start: int,
+        size: int = 1,
+        *,
+        equals: int | None = None,
+        not_equals: int | None = None,
+        at_least: int | None = None,
+        at_most: int | None = None,
+        changed: bool = False,
+        mask: int | None = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Block until a guest-physical field passes every test, checked by the emulator.
+
+        The emulator tests the field on every pump (about once per emulated
+        millisecond and at every retrace), so a value that holds only briefly
+        is still seen.  Returns ``satisfied`` and the value; never raises on
+        expiry.
+        """
+        if size not in (1, 2, 4):
+            raise CompanionError("size must be 1, 2 or 4")
+        payload: dict[str, Any] = {
+            "physical_start": int(physical_start),
+            "size": size,
+            "timeout_ms": max(1, int(timeout * 1000)),
+        }
+        for name, value in (("equals", equals), ("not_equals", not_equals), ("at_least", at_least),
+                            ("at_most", at_most), ("mask", mask)):
+            if value is not None:
+                if value < 0:
+                    raise CompanionError(f"{name} must be non-negative")
+                payload[name] = int(value)
+        if changed:
+            payload["changed"] = 1
+        if not changed and all(value is None for value in (equals, not_equals, at_least, at_most)):
+            raise CompanionError("give at least one test: equals, not_equals, at_least, at_most or changed")
+        return self.request("wait_memory", payload, timeout=timeout + 5.0)
 
     def run_timeline(self, clock: str, events: list[dict[str, Any]], timeout: float, expire_after_counter: int | None = None) -> dict[str, Any]:
         if clock not in {"video_frame", "pic_us", "cpu_cycles", "wall_clock"}:

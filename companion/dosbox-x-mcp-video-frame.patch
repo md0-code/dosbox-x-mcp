@@ -1,8 +1,9 @@
 diff --git a/src/hardware/vga_draw.cpp b/src/hardware/vga_draw.cpp
-index 8c55876..c9af16d 100644
+index 5ec90e1..0fbf094 100644
 --- a/src/hardware/vga_draw.cpp
 +++ b/src/hardware/vga_draw.cpp
-@@ -5964,5 +5964,8 @@ Bitu DEBUG_EnableDebugger(void);
+@@ -5964,7 +5964,10 @@ extern bool DEBUG_HaltOnRetrace;
+ Bitu DEBUG_EnableDebugger(void);
  #endif
  
 +extern void DOSBoxMCPV2VideoFrame(void);
@@ -11,3 +12,21 @@ index 8c55876..c9af16d 100644
 +	DOSBoxMCPV2VideoFrame();
  	double current_time = PIC_GetCurrentEventTime();
  
+ #if C_DEBUG
+@@ -8363,6 +8366,16 @@ void *VGA_PanningLatch_PIC_Event = (void*)((uintptr_t)VGA_PanningLatch);
+ void *VGA_VertInterrupt_PIC_Event = (void*)((uintptr_t)VGA_VertInterrupt);
+ void *VGA_VerticalTimer_PIC_Event = (void*)((uintptr_t)VGA_VerticalTimer);
+ 
++/* dosbox-x-mcp: a state saved from inside the retrace handler carries no
++ * pending retrace event, so after loading it the display never advances.
++ * Restart the retrace the way a refresh-rate change does. */
++void DOSBoxMCPV2RearmVerticalTimer(void) {
++	if (vga.mode == M_ERROR) return;
++	PIC_RemoveEvents(VGA_VerticalTimer);
++	vga.draw.lines_done = vga.draw.lines_total;
++	VGA_VerticalTimer(0);
++}
++
+ 
+ void POD_Save_VGA_Draw( std::ostream& stream )
+ {

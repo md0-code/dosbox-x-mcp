@@ -584,3 +584,36 @@ def decode_companion_snapshot(snapshot: dict[str, object]) -> dict[str, object]:
     if layout == "text_plane_interleaved":
         result.update({"columns": columns, "rows": rows, "font_height": font_height, "char9dot": bool(snapshot.get("char9dot", False)), "text_cell_stride": cell_stride, "font_plane": raw[2::4], "font_plane_source": "raw VGA plane 2 at the acknowledged frame"})
     return result
+
+
+# The attribute controller's power-on mapping of the 16 text colours to DAC entries.
+TEXT_DAC_INDEX = (0, 1, 2, 3, 4, 5, 20, 7, 56, 57, 58, 59, 60, 61, 62, 63)
+
+
+def companion_png(decoded: dict[str, object]) -> bytes:
+    """A viewable PNG of a decoded companion snapshot: indexed pages and text modes.
+
+    Text is drawn with the guest's own font out of plane 2, eight pixels per
+    cell, in the default attribute-to-DAC colour mapping.
+    """
+    palette = bytes(value & 0x3F for value in decoded["palette"])  # type: ignore[union-attr]
+    if decoded["kind"] == "indexed":
+        return png(bytes(decoded["pixels"]), palette, int(decoded["width"]), int(decoded["height"]))  # type: ignore[arg-type]
+    if decoded["kind"] != "text":
+        raise VgaError("only indexed and text snapshots can be drawn; capture the raw snapshot instead")
+    cells = decoded["pixels"]
+    font = decoded["font_plane"]
+    columns, rows = int(decoded["columns"]), int(decoded["rows"])  # type: ignore[arg-type]
+    font_height = int(decoded["font_height"]) or 16  # type: ignore[arg-type]
+    width, height = columns * 8, rows * font_height
+    page = bytearray(width * height)
+    for y, row in enumerate(cells):  # type: ignore[arg-type]
+        for x, cell in enumerate(row):
+            glyph = font[cell["character"] * 32 : cell["character"] * 32 + font_height]  # type: ignore[index]
+            ink = TEXT_DAC_INDEX[cell["foreground"]]
+            paper = TEXT_DAC_INDEX[cell["background"]]
+            for line, bits in enumerate(glyph):
+                base = (y * font_height + line) * width + x * 8
+                for bit in range(8):
+                    page[base + bit] = ink if bits & (0x80 >> bit) else paper
+    return png(bytes(page), palette, width, height)

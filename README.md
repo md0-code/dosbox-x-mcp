@@ -17,7 +17,7 @@ without changing a byte on disk.
 | --- | --- |
 | **Find a guest** | Locate a DOS guest from BIOS invariants alone — no profile, no marker, nothing known in advance. Walk the DOS memory chain and name every loaded program, its segment and the path it came from. |
 | **Address any segment** | Another program in a launcher chain, a TSR, an overlay, the interrupt vector table, EMS pages. Read, patch, dump, search. |
-| **Drive it** | Menu keys through the BIOS ring; authentic simultaneous make/break holds through the companion DOSBox-X hook; clicks through the game's post-INT-33h mouse words. None goes near the host's input queue. |
+| **Drive it** | Menu keys through the BIOS ring; authentic simultaneous make/break holds and the emulator's own INT 33h mouse through the companion DOSBox-X hook, or clicks through the game's post-INT-33h mouse words. None goes near the host's input queue. Runs headless, with no window at all. |
 | **See it** | Read the framebuffer straight out of the emulator's video memory: exact indices, no window, no scaling, no cost to the guest — confirmed against a reference frame. Or photograph the window when you must. |
 | **Experiment** | Compare exact frames, compensate camera motion, extract and track neutral changed regions, branch actions from one isolated save state, probe controls, scan unknown memory, and retain evidence separately from profiles. |
 | **Measure it** | Block on a memory condition, or sample a watch list at up to 200 Hz into a TSV — every column from one snapshot, so they cannot drift apart. Watch video memory for every distinct frame and when it appeared. |
@@ -38,10 +38,12 @@ Nothing here involves the host's input queue or screen.
 * **Held keys** enter DOSBox-X's own `KEYBOARD_AddKey` path through a small,
   versioned companion hook. This produces real make/break scan codes for IRQ1
   games, supports simultaneous keys, and never activates the emulator window.
-* **Clicks** are written into the words the game's own INT 33h handler fills
-  in — the state the game actually reads. They are rewritten continuously for a
-  moment, because the game's handler keeps overwriting them and a single write
-  loses that race.
+* **Clicks** go through DOSBox-X's own mouse driver by way of the companion:
+  the pointer is placed in the driver's INT 33h coordinates and its buttons
+  pressed and released, so any game sees an ordinary mouse. Without the
+  companion they are written into the words the game's own INT 33h handler
+  fills in, rewritten continuously for a moment because the game's handler
+  keeps overwriting them and a single write loses that race.
 * **Frames** come out of video memory. DOSBox stores a chain-4 page the way the
   hardware does — CPU offset `o` at linear `4 * (o & ~3) + (o & 3)` — so taking
   every sixteenth group of four turns a region back into a screen. Finding
@@ -102,6 +104,20 @@ and creating or overwriting host files. `DOSBOX_MCP_OUTPUT_DIR` is the base for 
 paths, not an enforced boundary; absolute paths are supported. Use distinct
 filenames to retain separate observations.
 
+### The companion build
+
+Held keys, the mouse driver, named states, exact frame timing and headless
+screen reads need a DOSBox-X built with the companion hook in `companion/`.
+On Windows, with Visual Studio Build Tools and a DOSBox-X checkout at tag
+`dosbox-x-v2026.07.02`:
+
+```powershell
+./companion/build-windows.ps1 -Source ./dosbox-x-src -Output ./dosbox-x-mcp.exe
+```
+
+The script applies the patches, builds the Release SDL2 x64 target and copies
+the binary to `-Output`. A stock DOSBox-X still works for everything else.
+
 ## Tools
 
 | Tool | What it does |
@@ -119,12 +135,13 @@ filenames to retain separate observations.
 | `dosbox_hold_keys` | hold simultaneous authentic keys for a bounded duration |
 | `dosbox_run_timeline` | schedule ordered input, capture, memory and trace events against emulator counters |
 | `dosbox_companion_status` | report protocol-v2 capabilities, session identity and guest-time counters |
-| `dosbox_click` | click through the game's own mouse words |
+| `dosbox_click` | move and click through the emulator's mouse driver or the game's own mouse words |
 | `dosbox_hold_buttons` | hold buttons down, optionally until a memory test passes |
+| `dosbox_state` | save, load and list named whole-machine states, headless |
 | `dosbox_read_memory` | read the data segment, or any segment |
 | `dosbox_write_memory` | patch the data segment, or any segment |
 | `dosbox_dump_segment` | write a whole 64 KiB segment to a file |
-| `dosbox_wait_for` | block until a memory field satisfies a test |
+| `dosbox_wait_for` | block until a memory field in the data segment or any segment satisfies a test |
 | `dosbox_sample` | sample a watch list over time into a TSV |
 | `dosbox_view_screen` | return the current frame as an image to look at |
 | `dosbox_capture_screen` | save an exact frame, from video memory or the window |
@@ -402,6 +419,7 @@ allocation.
 | --- | --- | --- | --- |
 | Guest memory, segments, search, keys, clicks | yes | yes | no backend |
 | Framebuffer, sampling, traces | yes | yes | no backend |
+| No window at all (`headless=true`) | yes | yes | — |
 | Window list, capture, resize | yes | with X11 | — |
 | Emulator menu commands | yes | no — use an isolated display | — |
 | Offscreen display | — | with `Xvfb` | — |

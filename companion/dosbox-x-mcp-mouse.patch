@@ -1,0 +1,50 @@
+diff --git a/src/ints/mouse.cpp b/src/ints/mouse.cpp
+index 7900e64..62ed607 100644
+--- a/src/ints/mouse.cpp
++++ b/src/ints/mouse.cpp
+@@ -2904,3 +2904,45 @@ private:
+ 	}
+ } dummy;
+ }
++
++/* dosbox-x-mcp: place the INT 33h pointer and set its buttons from the
++ * companion channel, without the host pointer or window focus. A coordinate
++ * or button mask of -1 keeps the current value. */
++void DOSBoxMCPMouseSet(int x, int y, int buttons) {
++    float fx = x < 0 ? mouse.x : (float)x;
++    float fy = y < 0 ? mouse.y : (float)y;
++    if (fx > mouse.max_x) fx = mouse.max_x;
++    if (fx < mouse.min_x) fx = mouse.min_x;
++    if (fy > mouse.max_y) fy = mouse.max_y;
++    if (fy < mouse.min_y) fy = mouse.min_y;
++    const float dx = fx - mouse.x, dy = fy - mouse.y;
++    if (dx != 0.0f || dy != 0.0f) {
++        mouse.mickey_x += (int32_t)(dx * mouse.mickeysPerPixel_x);
++        mouse.mickey_y += (int32_t)(dy * mouse.mickeysPerPixel_y);
++        if (mouse.mickey_x >= 32768) mouse.mickey_x -= 65536;
++        else if (mouse.mickey_x <= -32769) mouse.mickey_x += 65536;
++        if (mouse.mickey_y >= 32768) mouse.mickey_y -= 65536;
++        else if (mouse.mickey_y <= -32769) mouse.mickey_y += 65536;
++        mouse.x = fx;
++        mouse.y = fy;
++        Mouse_AddEvent(MOUSE_HAS_MOVED);
++    }
++    if (buttons < 0) return;
++    for (uint8_t button = 0; button < 3; ++button) {
++        const bool want = ((buttons >> button) & 1) != 0;
++        const bool have = ((mouse.buttons >> button) & 1) != 0;
++        if (want && !have) Mouse_ButtonPressed(button);
++        else if (!want && have) Mouse_ButtonReleased(button);
++    }
++}
++
++void DOSBoxMCPMouseGet(int state[8]) {
++    state[0] = POS_X;
++    state[1] = POS_Y;
++    state[2] = mouse.buttons;
++    state[3] = mouse.min_x;
++    state[4] = mouse.max_x;
++    state[5] = mouse.min_y;
++    state[6] = mouse.max_y;
++    state[7] = mouse.hidden;
++}

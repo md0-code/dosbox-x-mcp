@@ -16,6 +16,8 @@ and the DS-relative calls say so rather than guessing.
 """
 from __future__ import annotations
 
+import re
+import shutil
 import struct
 import threading
 import time
@@ -42,6 +44,7 @@ KEYBOARD_TAIL = 0x001C
 KEYBOARD_START = 0x001E
 KEYBOARD_END = 0x003E
 GUEST_SPAN = 0x120000  # conventional memory plus a margin for the HMA
+STATE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 # ASCII / scan-code pairs as INT 16h hands them out.  Letters, space, enter,
 # escape and the arrows are the set proven against the game; the rest follow the
@@ -567,6 +570,174 @@ class Session:
         finally:
             process.write(self.ds_base + buttons_at, b"\x00\x00")
         return {"writes": writes, "stopped_on": stopped, "observed": observed}
+
+    # ── the emulator's own mouse driver, through the companion ─────────────
+
+    def has_game_mouse_words(self) -> bool:
+        return self.profile.mouse_buttons is not None and self.profile.mouse_position is not None
+
+    def _companion_mouse(self) -> CompanionClient:
+        client = self.companion(required=True)
+        assert client is not None
+        if not client.capabilities.get("mouse"):
+            raise SessionError(
+                "this emulator's companion has no mouse operation; rebuild it from "
+                "companion/ or give the profile the game's mouse words"
+            )
+        return client
+
+    def screen_size(self) -> tuple[int, int]:
+        """The active mode's logical size, from the companion's video state."""
+        client = self.companion(required=True)
+        assert client is not None
+        state = client.request("video_snapshot", {"after_frames": 0, "max_bytes": 1})
+        return int(state["width"]), int(state["height"])
+
+    def pointer(self, x: int | None, y: int | None, buttons: int | None, space: str = "screen") -> dict[str, object]:
+        """Move the guest's INT 33h pointer and set its buttons.
+
+        In ``screen`` space x and y are pixels of the active mode and are scaled
+        onto the range the game gave the mouse driver (mode 13h games commonly
+        use 0..639 across 320 pixels); ``driver`` space passes them unchanged.
+        """
+        client = self._companion_mouse()
+        mapped_x, mapped_y = x, y
+        if space == "screen" and (x is not None or y is not None):
+            state = client.mouse()
+            width, height = self.screen_size()
+            if x is not None:
+                if not 0 <= x < width:
+                    raise SessionError(f"x={x} is outside the {width}-pixel-wide screen")
+                span = int(state["max_x"]) - int(state["min_x"])
+                mapped_x = int(state["min_x"]) + (x * (span + 1)) // width if span >= width else x
+            if y is not None:
+                if not 0 <= y < height:
+                    raise SessionError(f"y={y} is outside the {height}-pixel-high screen")
+                span = int(state["max_y"]) - int(state["min_y"])
+                mapped_y = int(state["min_y"]) + (y * (span + 1)) // height if span >= height else y
+        result = client.mouse(mapped_x, mapped_y, buttons)
+        return {key: result[key] for key in ("x", "y", "buttons", "min_x", "max_x", "min_y", "max_y", "hidden")}
+
+    def click_driver(self, x: int, y: int, duration: float, button: int = 1, space: str = "screen") -> dict[str, object]:
+        """Move, press, hold for ``duration`` and release, through the mouse driver."""
+        placed = self.pointer(x, y, 0, space)
+        if button:
+            self._companion_mouse().mouse(buttons=button)
+            time.sleep(duration)
+            self._companion_mouse().mouse(buttons=0)
+        return placed
+
+    def hold_driver(
+        self, buttons: int, seconds: float, stop_when: Condition | None = None, poll_interval: float = 0.25
+    ) -> dict[str, object]:
+        """Hold driver buttons, optionally until a data-segment test passes."""
+        client = self._companion_mouse()
+        client.mouse(buttons=buttons)
+        stopped, observed = "timeout", None
+        deadline = time.perf_counter() + seconds
+        try:
+            while time.perf_counter() < deadline:
+                if stop_when is not None:
+                    segment = self.segment()
+                    observed = stop_when.value(segment)
+                    if stop_when.holds(segment):
+                        stopped = "condition"
+                        break
+                time.sleep(min(poll_interval, max(0.0, deadline - time.perf_counter())))
+        finally:
+            client.mouse(buttons=0)
+        return {"stopped_on": stopped, "observed": observed}
+
+    # ── waiting on any guest address ───────────────────────────────────────
+
+    def wait_physical(
+        self, physical: int, size: int, tests: dict[str, int | None], any_of: tuple[int, ...] | None,
+        timeout: float, poll_interval: float,
+    ) -> dict[str, object]:
+        """Wait on a guest-physical field: checked inside the emulator when it can be."""
+        client = self.companion(required=False)
+        if client is not None and client.capabilities.get("wait_memory") and any_of is None:
+            result = client.wait_memory(physical, size, timeout=timeout, **tests)
+            return {
+                "satisfied": bool(result["satisfied"]),
+                "value": result["value"],
+                "waited_seconds": round(int(result["waited_ms"]) / 1000, 3),
+                "checked_by": "emulator",
+                "checks": result["checks"],
+            }
+        condition = Condition(offset=0, size=size, any_of=any_of, **tests)
+        target = self.guest()
+        started = time.perf_counter()
+        value: int | None = None
+        while True:
+            raw = target.read_physical(physical, size)
+            value = condition.value(raw)
+            if condition.holds(raw) or time.perf_counter() - started >= timeout:
+                break
+            time.sleep(poll_interval)
+        return {
+            "satisfied": condition.holds(raw),
+            "value": value,
+            "waited_seconds": round(time.perf_counter() - started, 3),
+            "checked_by": "polling",
+        }
+
+    # ── named save states ──────────────────────────────────────────────────
+
+    def _state_paths(self, name: str | None) -> tuple[Path, Path | None]:
+        if self.state_directory is None:
+            raise SessionError(
+                "save states need an isolated state directory: launch with "
+                "dosbox_launch(state_directory=...)"
+            )
+        slot = self.state_directory / "100.sav"
+        if name is None:
+            return slot, None
+        if not STATE_NAME.fullmatch(name) or name == "100":
+            raise SessionError(
+                f"state name {name!r} must start with a letter or digit and use only letters, digits, '.', '_' or '-' (and is not '100', the working slot)"
+            )
+        return slot, self.state_directory / f"{name}.sav"
+
+    def save_state(self, name: str | None = None) -> dict[str, object]:
+        """Save the whole machine; with a name, keep a copy beside the working slot."""
+        slot, named = self._state_paths(name)
+        client = self.companion(required=True)
+        assert client is not None
+        client.request("save_state", timeout=60.0)
+        if named is not None:
+            shutil.copyfile(slot, named)
+        kept = named or slot
+        return {"state": kept.stem, "path": str(kept), "bytes": kept.stat().st_size}
+
+    def load_state(self, name: str | None = None) -> dict[str, object]:
+        """Restore the machine from the working slot or a named state."""
+        slot, named = self._state_paths(name)
+        source = named or slot
+        if not source.is_file() or source.stat().st_size == 0:
+            raise SessionError(f"no saved state at {source}")
+        if named is not None:
+            shutil.copyfile(named, slot)
+        client = self.companion(required=True)
+        assert client is not None
+        result = client.request("load_state", timeout=60.0)
+        self.release_all_keys()
+        return {
+            "state": source.stem,
+            "path": str(source),
+            "post_restore_frame": bool(result.get("post_restore_frame")),
+            "retrace_rearmed": bool(result.get("retrace_rearmed")),
+        }
+
+    def list_states(self) -> list[dict[str, object]]:
+        if self.state_directory is None:
+            return []
+        return [
+            {"state": path.stem, "bytes": path.stat().st_size,
+             "modified": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(path.stat().st_mtime))}
+            for path in sorted(self.state_directory.glob("*.sav"))
+            if path.stem != "100"
+        ]
 
 
     # ── sampling ───────────────────────────────────────────────────────────

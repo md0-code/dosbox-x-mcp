@@ -14,7 +14,7 @@ if ($LASTEXITCODE -ne 0 -or $tag -ne "dosbox-x-v2026.07.02") {
 
 $include = Join-Path $PSScriptRoot "dosbox-x-mcp-v2.inc"
 Copy-Item -LiteralPath $include -Destination (Join-Path $sourcePath "src\gui\dosbox-x-mcp-v2.inc") -Force
-foreach ($patchName in @("dosbox-x-mcp-keyboard-v1.patch", "dosbox-x-mcp-write-watch.patch", "dosbox-x-mcp-irq-ack.patch", "dosbox-x-mcp-video-frame.patch", "dosbox-x-savestate-flag-loop.patch")) {
+foreach ($patchName in @("dosbox-x-mcp-keyboard-v1.patch", "dosbox-x-mcp-write-watch.patch", "dosbox-x-mcp-irq-ack.patch", "dosbox-x-mcp-video-frame.patch", "dosbox-x-mcp-mouse.patch", "dosbox-x-savestate-flag-loop.patch")) {
     $patch = Join-Path $PSScriptRoot $patchName
     & git -C $sourcePath apply --check $patch
     if ($LASTEXITCODE -eq 0) {

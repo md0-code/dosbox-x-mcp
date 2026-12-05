@@ -131,12 +131,21 @@ def launch(
     isolated: bool = False,
     save_directory: Path | None = None,
     companion_token: str | None = None,
+    headless: bool = False,
 ) -> tuple[subprocess.Popen, Display | None]:
-    """Start the emulator, optionally on a display of its own."""
+    """Start the emulator, optionally on a display of its own or with none at all.
+
+    Headless runs SDL's dummy video and audio drivers: no window, no sound
+    device, nothing on the desktop.  The companion channel is then the only
+    way to see the screen and to save or load states.
+    """
     display: Display | None = None
     environment = dict(os.environ)
     if companion_token is not None:
         environment["DOSBOX_X_MCP_TOKEN"] = companion_token
+    if headless:
+        environment["SDL_VIDEODRIVER"] = "dummy"
+        environment["SDL_AUDIODRIVER"] = "dummy"
     if isolated:
         host.require("isolated_display")
         display = start_display()
@@ -152,6 +161,10 @@ def launch(
                     "dosbox saveslot=100",
                     "-set",
                     "dosbox saveremark=false",
+                    # A version, program or memory mismatch otherwise asks for
+                    # confirmation in a modal dialog nobody can answer.
+                    "-set",
+                    "dosbox forceloadstate=true",
                 ]
             )
         process = subprocess.Popen(
@@ -160,6 +173,8 @@ def launch(
             env=environment,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            # CREATE_NO_WINDOW: no console flashes up for a headless emulator.
+            creationflags=0x08000000 if headless and os.name == "nt" else 0,
         )
     except OSError as failure:
         if display is not None:

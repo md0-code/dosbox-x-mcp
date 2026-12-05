@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 #include "vga.h"
+#include "paging.h"
 
 #if !defined(WIN32)
 # include <errno.h>
@@ -36,8 +37,20 @@ struct DOSBoxMCPV2TimelineEvent {
     uint32_t length;
     uint32_t capture_bytes;
     uint32_t hit_limit;
+    int mouse_x, mouse_y, mouse_buttons;
     std::string acknowledgement;
     std::string observation;
+};
+
+struct DOSBoxMCPV2MemoryTest {
+    uint32_t physical;
+    unsigned int size;
+    uint32_t mask;
+    bool has_equals, has_not_equals, has_at_least, has_at_most, changed;
+    uint32_t equals, not_equals, at_least, at_most, initial;
+    uint64_t deadline_pic;
+    uint32_t started_wall, limit_wall;
+    uint64_t checks;
 };
 
 static std::string dosbox_mcp_v2_token;
@@ -64,9 +77,30 @@ static uint64_t dosbox_mcp_v2_restore_cycles = 0;
 static bool dosbox_mcp_v2_video_wait = false;
 static uint64_t dosbox_mcp_v2_video_target = 0;
 static size_t dosbox_mcp_v2_video_limit = 0;
+static uint32_t dosbox_mcp_v2_video_wall = 0;
+static uint64_t dosbox_mcp_v2_video_origin = 0;
+/* Requests are taken only from the GFX_Events pump. A save taken inside the
+ * vertical-retrace handler would miss that handler's next PIC event, and a
+ * load there would resume a retrace that belongs to the replaced state. */
+static bool dosbox_mcp_v2_in_vga = false;
+static bool dosbox_mcp_v2_restore_fixup = false;
+static bool dosbox_mcp_v2_restore_rearmed = false;
+static uint32_t dosbox_mcp_v2_restore_wall = 0;
+static uint64_t dosbox_mcp_v2_restore_after = 0;
+struct DOSBoxMCPV2PumpGuard {
+    DOSBoxMCPV2PumpGuard() { dosbox_mcp_v2_in_vga = true; }
+    ~DOSBoxMCPV2PumpGuard() { dosbox_mcp_v2_in_vga = false; }
+};
+static bool dosbox_mcp_v2_memory_wait = false;
+static DOSBoxMCPV2MemoryTest dosbox_mcp_v2_memory_test;
 
 extern void SaveGameState_Run(void);
 extern void LoadGameState_Run(void);
+extern size_t GetGameState_Run(void);
+bool Get_Custom_SaveDir(std::string& savedir);
+void DOSBoxMCPMouseSet(int x, int y, int buttons);
+void DOSBoxMCPMouseGet(int state[8]);
+void DOSBoxMCPV2RearmVerticalTimer(void);
 
 void DOSBoxMCPKeyboardIRQ1Observed(void) { ++dosbox_mcp_v2_irq1_sequence; }
 
@@ -225,6 +259,45 @@ static std::vector<int> DOSBoxMCPV2Integers(const std::string &json, const char 
     return result;
 }
 
+static bool DOSBoxMCPV2Has(const std::string &json, const char *key) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t at = json.find(needle);
+    if (at == std::string::npos) return false;
+    at += needle.size();
+    while (at < json.size() && (json[at] == ' ' || json[at] == '\t')) ++at;
+    if (at >= json.size() || json[at] != ':') return false;
+    while (++at < json.size() && (json[at] == ' ' || json[at] == '\t')) {}
+    return at < json.size() && json[at] >= '0' && json[at] <= '9';
+}
+
+static int DOSBoxMCPV2Optional(const std::string &json, const char *key) {
+    return DOSBoxMCPV2Has(json, key) ? (int)std::min<uint64_t>(DOSBoxMCPV2Integer(json, key), 0x7fffffff) : -1;
+}
+
+static uint32_t DOSBoxMCPV2ReadGuest(uint32_t physical, unsigned int size) {
+    const HostPt at = MemBase + physical;
+    return size == 1 ? host_readb(at) : (size == 2 ? host_readw(at) : host_readd(at));
+}
+
+static std::string DOSBoxMCPV2MouseState(void) {
+    int state[8];
+    DOSBoxMCPMouseGet(state);
+    std::ostringstream out;
+    out << "{\"x\":" << state[0] << ",\"y\":" << state[1] << ",\"buttons\":" << state[2]
+        << ",\"min_x\":" << state[3] << ",\"max_x\":" << state[4] << ",\"min_y\":" << state[5]
+        << ",\"max_y\":" << state[6] << ",\"hidden\":" << state[7] << "}";
+    return out.str();
+}
+
+static bool DOSBoxMCPV2StateFile(std::string &path) {
+    std::string directory;
+    if (!Get_Custom_SaveDir(directory) || directory.empty()) return false;
+    std::ostringstream out;
+    out << directory << CROSS_FILESPLIT << (GetGameState_Run() + 1) << ".sav";
+    path = out.str();
+    return true;
+}
+
 static uint64_t DOSBoxMCPV2PICUS(void) {
     const double value = PIC_FullIndex() * 1000.0;
     return value > 0.0 ? (uint64_t)value : 0;
@@ -329,6 +402,7 @@ static bool DOSBoxMCPV2ClientAlive(void) {
     dosbox_mcp_write_watch_enabled = false;
     dosbox_mcp_v2_watch_in_timeline = false;
     dosbox_mcp_v2_video_wait = false;
+    dosbox_mcp_v2_memory_wait = false;
     dosbox_mcp_v2_connected = false;
     DisconnectNamedPipe(dosbox_mcp_v2_pipe);
     dosbox_mcp_v2_input.clear();
@@ -345,6 +419,7 @@ static bool DOSBoxMCPV2ClientAlive(void) {
     dosbox_mcp_write_watch_enabled = false;
     dosbox_mcp_v2_watch_in_timeline = false;
     dosbox_mcp_v2_video_wait = false;
+    dosbox_mcp_v2_memory_wait = false;
     DOSBoxMCPV2CloseClient();
     return false;
 #endif
@@ -421,6 +496,44 @@ static std::string DOSBoxMCPV2Event(const char *type, uint64_t pic, uint64_t fra
     return out.str();
 }
 
+static void DOSBoxMCPV2RestoreFixup(void) {
+    if (!dosbox_mcp_v2_restore_fixup) return;
+    dosbox_mcp_v2_restore_fixup = false;
+    /* DOSBox-X's memory state keeps the A0000-FFFFF page handlers of the
+     * running session instead of deriving them from the loaded VGA state, so a
+     * state loaded into another emulator process can leave video memory
+     * mapped to the empty handler: the guest draws and nothing lands. */
+    VGA_SetupHandlers();
+    PAGING_ClearTLB();
+}
+
+static void DOSBoxMCPV2RestoreAck(bool frame) {
+    /* Built one statement at a time: each event takes the next sequence. */
+    const std::string started = DOSBoxMCPV2Event("load_started", dosbox_mcp_v2_restore_pic, dosbox_mcp_v2_restore_frame, dosbox_mcp_v2_restore_cycles);
+    const std::string completed = DOSBoxMCPV2Event("load_completed", DOSBoxMCPV2PICUS(), dosbox_mcp_v2_frame, DOSBoxMCPV2Cycles());
+    std::ostringstream events, result;
+    events << '[' << started << ',' << completed;
+    if (frame) {
+        const std::string presented = DOSBoxMCPV2Event("post_restore_frame", DOSBoxMCPV2PICUS(), dosbox_mcp_v2_frame, DOSBoxMCPV2Cycles());
+        events << ',' << presented;
+    }
+    events << ']';
+    result << "{\"loaded\":true,\"post_restore_frame\":" << (frame ? "true" : "false")
+           << ",\"retrace_rearmed\":" << (dosbox_mcp_v2_restore_rearmed ? "true" : "false") << "}";
+    dosbox_mcp_v2_restore_wait = false;
+    DOSBoxMCPV2Write(DOSBoxMCPV2Envelope(dosbox_mcp_v2_request_id, result.str(), events.str()));
+}
+
+static bool DOSBoxMCPV2MemoryHolds(uint32_t value) {
+    const DOSBoxMCPV2MemoryTest &test = dosbox_mcp_v2_memory_test;
+    if (test.changed && value == test.initial) return false;
+    if (test.has_equals && value != test.equals) return false;
+    if (test.has_not_equals && value == test.not_equals) return false;
+    if (test.has_at_least && value < test.at_least) return false;
+    if (test.has_at_most && value > test.at_most) return false;
+    return true;
+}
+
 static bool DOSBoxMCPV2ParseTimeline(const std::string &json) {
     dosbox_mcp_v2_timeline.clear();
     uint64_t captured_bytes = 0;
@@ -453,6 +566,9 @@ static bool DOSBoxMCPV2ParseTimeline(const std::string &json) {
         event.length = (uint32_t)DOSBoxMCPV2Integer(object, "length");
         event.capture_bytes = (uint32_t)DOSBoxMCPV2Integer(object, "capture_bytes");
         event.hit_limit = (uint32_t)DOSBoxMCPV2Integer(object, "hit_limit");
+        event.mouse_x = DOSBoxMCPV2Optional(object, "x");
+        event.mouse_y = DOSBoxMCPV2Optional(object, "y");
+        event.mouse_buttons = DOSBoxMCPV2Optional(object, "buttons");
         captured_bytes += event.capture_bytes;
         if (event.kind == "memory_snapshot" || event.kind == "presentation_snapshot")
             captured_bytes += event.length;
@@ -480,7 +596,8 @@ static void DOSBoxMCPV2Begin(const std::string &json) {
         std::ostringstream result;
         result << "{\"build\":{\"dosbox_x_version\":\"" << VERSION << "\",\"source_tag\":\"dosbox-x-v2026.07.02\",\"companion_protocol\":2},"
                "\"capabilities\":{\"timeline\":true,\"authentic_keyboard\":true,\"save_load_ack\":true,"
-               "\"write_watch\":true,\"video_snapshot\":true,\"presentation_snapshot\":true,\"transport\":\""
+               "\"write_watch\":true,\"video_snapshot\":true,\"presentation_snapshot\":true,"
+               "\"mouse\":true,\"wait_memory\":true,\"restore_repair\":true,\"transport\":\""
 #if defined(WIN32)
                << "windows_named_pipe"
 #else
@@ -490,9 +607,56 @@ static void DOSBoxMCPV2Begin(const std::string &json) {
         DOSBoxMCPV2Write(DOSBoxMCPV2Envelope(request, result.str()));
         return;
     }
+    if (operation == "save_state" || operation == "load_state") {
+        /* DOSBox-X reports a missing slot or save directory with a modal
+         * message box, which would block a headless emulator for good. */
+        std::string state_file;
+        if (!DOSBoxMCPV2StateFile(state_file)) {
+            DOSBoxMCPV2Error(request, "no save directory; launch DOSBox-X with -savedir"); return;
+        }
+        if (operation == "load_state") {
+            FILE *probe = fopen(state_file.c_str(), "rb");
+            if (probe == NULL) { DOSBoxMCPV2Error(request, "no state file at " + state_file); return; }
+            fclose(probe);
+        }
+    }
+    if (operation == "mouse") {
+        DOSBoxMCPMouseSet(DOSBoxMCPV2Optional(json, "x"), DOSBoxMCPV2Optional(json, "y"), DOSBoxMCPV2Optional(json, "buttons"));
+        const std::string event = DOSBoxMCPV2Event("mouse_applied", DOSBoxMCPV2PICUS(), dosbox_mcp_v2_frame, DOSBoxMCPV2Cycles());
+        DOSBoxMCPV2Write(DOSBoxMCPV2Envelope(request, DOSBoxMCPV2MouseState(), std::string("[") + event + "]"));
+        return;
+    }
+    if (operation == "wait_memory") {
+        DOSBoxMCPV2MemoryTest &test = dosbox_mcp_v2_memory_test;
+        test.physical = (uint32_t)DOSBoxMCPV2Integer(json, "physical_start");
+        test.size = (unsigned int)DOSBoxMCPV2Integer(json, "size", 1);
+        test.mask = (uint32_t)DOSBoxMCPV2Integer(json, "mask", 0xffffffffu);
+        test.has_equals = DOSBoxMCPV2Has(json, "equals");
+        test.has_not_equals = DOSBoxMCPV2Has(json, "not_equals");
+        test.has_at_least = DOSBoxMCPV2Has(json, "at_least");
+        test.has_at_most = DOSBoxMCPV2Has(json, "at_most");
+        test.equals = (uint32_t)DOSBoxMCPV2Integer(json, "equals");
+        test.not_equals = (uint32_t)DOSBoxMCPV2Integer(json, "not_equals");
+        test.at_least = (uint32_t)DOSBoxMCPV2Integer(json, "at_least");
+        test.at_most = (uint32_t)DOSBoxMCPV2Integer(json, "at_most");
+        test.changed = DOSBoxMCPV2Integer(json, "changed") != 0;
+        const uint64_t timeout_ms = DOSBoxMCPV2Integer(json, "timeout_ms", 10000);
+        if (MemBase == NULL || (test.size != 1 && test.size != 2 && test.size != 4) || test.physical >= MemSize ||
+            test.size > MemSize - test.physical || timeout_ms == 0 || timeout_ms > 600000 ||
+            !(test.has_equals || test.has_not_equals || test.has_at_least || test.has_at_most || test.changed)) {
+            DOSBoxMCPV2Error(request, "invalid bounded memory wait"); return;
+        }
+        test.initial = DOSBoxMCPV2ReadGuest(test.physical, test.size) & test.mask;
+        test.started_wall = SDL_GetTicks();
+        test.limit_wall = (uint32_t)timeout_ms;
+        test.checks = 0;
+        dosbox_mcp_v2_request_id = request;
+        dosbox_mcp_v2_memory_wait = true;
+        return;
+    }
     if (operation == "save_state") {
         const uint64_t start_pic = DOSBoxMCPV2PICUS(), start_frame = dosbox_mcp_v2_frame, start_cycles = DOSBoxMCPV2Cycles();
-        SaveGameState_Run();
+        { DOSBoxMCPV2PumpGuard guard; SaveGameState_Run(); }
         const std::string started_event = DOSBoxMCPV2Event("save_started", start_pic, start_frame, start_cycles);
         const std::string completed_event = DOSBoxMCPV2Event("save_completed", DOSBoxMCPV2PICUS(), dosbox_mcp_v2_frame, DOSBoxMCPV2Cycles());
         std::ostringstream events;
@@ -507,9 +671,15 @@ static void DOSBoxMCPV2Begin(const std::string &json) {
         dosbox_mcp_v2_restore_cycles = DOSBoxMCPV2Cycles();
         dosbox_mcp_v2_request_id = request;
         dosbox_mcp_v2_restore_wait = true;
-        /* Some DOSBox-X state components resume through a non-local control
-         * transfer, so every continuation marker must be armed first. */
-        LoadGameState_Run();
+        dosbox_mcp_v2_restore_after = ~(uint64_t)0;
+        dosbox_mcp_v2_restore_wall = SDL_GetTicks();
+        dosbox_mcp_v2_restore_rearmed = false;
+        dosbox_mcp_v2_restore_fixup = true;
+        /* Every continuation marker is armed before loading. Loading can run
+         * the retrace synchronously, so the pump is kept out of it. */
+        { DOSBoxMCPV2PumpGuard guard; LoadGameState_Run(); }
+        dosbox_mcp_v2_restore_after = dosbox_mcp_v2_frame;
+        DOSBoxMCPV2RestoreFixup();
         return;
     }
     if (operation == "observe_writes") {
@@ -542,6 +712,8 @@ static void DOSBoxMCPV2Begin(const std::string &json) {
         dosbox_mcp_v2_request_id = request;
         dosbox_mcp_v2_video_target = dosbox_mcp_v2_frame + after;
         dosbox_mcp_v2_video_limit = (size_t)maximum;
+        dosbox_mcp_v2_video_wall = SDL_GetTicks();
+        dosbox_mcp_v2_video_origin = dosbox_mcp_v2_frame;
         dosbox_mcp_v2_video_wait = true;
         return;
     }
@@ -638,24 +810,52 @@ static void DOSBoxMCPV2FinishTimeline(void) {
 
 static void DOSBoxMCPV2Pump(void) {
     if (dosbox_mcp_v2_token.empty()) return;
-    if ((dosbox_mcp_v2_active || dosbox_mcp_v2_restore_wait || dosbox_mcp_write_watch_enabled || dosbox_mcp_v2_video_wait) && !DOSBoxMCPV2ClientAlive()) return;
-    if (dosbox_mcp_v2_restore_wait && dosbox_mcp_v2_frame > dosbox_mcp_v2_restore_frame) {
-        const std::string started_event = DOSBoxMCPV2Event("load_started", dosbox_mcp_v2_restore_pic, dosbox_mcp_v2_restore_frame, dosbox_mcp_v2_restore_cycles);
-        const std::string completed_event = DOSBoxMCPV2Event("load_completed", DOSBoxMCPV2PICUS(), dosbox_mcp_v2_frame, DOSBoxMCPV2Cycles());
-        const std::string frame_event = DOSBoxMCPV2Event("post_restore_frame", DOSBoxMCPV2PICUS(), dosbox_mcp_v2_frame, DOSBoxMCPV2Cycles());
-        std::ostringstream events;
-        events << '[' << started_event << ',' << completed_event << ',' << frame_event << ']';
-        dosbox_mcp_v2_restore_wait = false;
-        DOSBoxMCPV2Write(DOSBoxMCPV2Envelope(dosbox_mcp_v2_request_id, "{\"loaded\":true,\"post_restore_frame\":true}", events.str()));
+    DOSBoxMCPV2RestoreFixup();
+    if ((dosbox_mcp_v2_active || dosbox_mcp_v2_restore_wait || dosbox_mcp_write_watch_enabled || dosbox_mcp_v2_video_wait ||
+         dosbox_mcp_v2_memory_wait) && !DOSBoxMCPV2ClientAlive()) return;
+    if (dosbox_mcp_v2_restore_wait && dosbox_mcp_v2_frame > dosbox_mcp_v2_restore_after) DOSBoxMCPV2RestoreAck(true);
+    else if (dosbox_mcp_v2_restore_wait && !dosbox_mcp_v2_in_vga) {
+        /* A state saved from inside the retrace handler by an older build has
+         * no pending retrace event, and the display then never advances.
+         * Re-arm the retrace once; after that, acknowledge without a frame
+         * rather than leaving the client waiting forever. */
+        const uint32_t waited = SDL_GetTicks() - dosbox_mcp_v2_restore_wall;
+        if (!dosbox_mcp_v2_restore_rearmed && waited >= 500) {
+            dosbox_mcp_v2_restore_rearmed = true;
+            DOSBoxMCPV2RearmVerticalTimer();
+            return;
+        }
+        if (waited >= 3000) DOSBoxMCPV2RestoreAck(false);
     }
     if (dosbox_mcp_v2_restore_wait) return;
-    if (dosbox_mcp_v2_video_wait && dosbox_mcp_v2_frame >= dosbox_mcp_v2_video_target) {
-        const std::string observation = DOSBoxMCPV2VideoObservation(dosbox_mcp_v2_video_limit);
+    const bool video_stalled = dosbox_mcp_v2_video_wait && !dosbox_mcp_v2_in_vga &&
+        dosbox_mcp_v2_frame == dosbox_mcp_v2_video_origin && SDL_GetTicks() - dosbox_mcp_v2_video_wall >= 2000;
+    if (dosbox_mcp_v2_video_wait && (dosbox_mcp_v2_frame >= dosbox_mcp_v2_video_target || video_stalled)) {
+        std::string observation = DOSBoxMCPV2VideoObservation(dosbox_mcp_v2_video_limit);
+        observation.insert(observation.size() - 1, video_stalled ? ",\"frame_stalled\":true" : ",\"frame_stalled\":false");
         const std::string event = DOSBoxMCPV2Event("video_snapshot", DOSBoxMCPV2PICUS(), dosbox_mcp_v2_frame, DOSBoxMCPV2Cycles());
         dosbox_mcp_v2_video_wait = false;
         DOSBoxMCPV2Write(DOSBoxMCPV2Envelope(dosbox_mcp_v2_request_id, observation, std::string("[") + event + "]"));
     }
     if (dosbox_mcp_v2_video_wait) return;
+    if (dosbox_mcp_v2_memory_wait) {
+        DOSBoxMCPV2MemoryTest &test = dosbox_mcp_v2_memory_test;
+        const uint32_t value = DOSBoxMCPV2ReadGuest(test.physical, test.size) & test.mask;
+        ++test.checks;
+        const bool satisfied = DOSBoxMCPV2MemoryHolds(value);
+        const uint32_t waited = SDL_GetTicks() - test.started_wall;
+        if (satisfied || waited >= test.limit_wall) {
+            std::ostringstream result;
+            result << "{\"satisfied\":" << (satisfied ? "true" : "false") << ",\"value\":" << value
+                   << ",\"initial\":" << test.initial << ",\"checks\":" << test.checks
+                   << ",\"waited_ms\":" << waited << ",\"counters\":" << DOSBoxMCPV2Counters() << "}";
+            const std::string event = DOSBoxMCPV2Event(satisfied ? "memory_condition_met" : "memory_wait_expired",
+                DOSBoxMCPV2PICUS(), dosbox_mcp_v2_frame, DOSBoxMCPV2Cycles());
+            dosbox_mcp_v2_memory_wait = false;
+            DOSBoxMCPV2Write(DOSBoxMCPV2Envelope(dosbox_mcp_v2_request_id, result.str(), std::string("[") + event + "]"));
+        }
+        return;
+    }
     if (dosbox_mcp_write_watch_enabled && !dosbox_mcp_v2_watch_in_timeline && DOSBoxMCPV2Counter(dosbox_mcp_v2_watch_clock) >= dosbox_mcp_v2_watch_until) {
         dosbox_mcp_write_watch_enabled = false;
         std::ostringstream result;
@@ -676,7 +876,7 @@ static void DOSBoxMCPV2Pump(void) {
         DOSBoxMCPV2Write(DOSBoxMCPV2Envelope(dosbox_mcp_v2_request_id, result.str()));
     }
     if (dosbox_mcp_write_watch_enabled && !dosbox_mcp_v2_watch_in_timeline) return;
-    if (!dosbox_mcp_v2_active) {
+    if (!dosbox_mcp_v2_active && !dosbox_mcp_v2_in_vga) {
         std::string request;
         if (DOSBoxMCPV2ReadRequest(request)) DOSBoxMCPV2Begin(request);
     }
@@ -773,6 +973,11 @@ static void DOSBoxMCPV2Pump(void) {
             event.acknowledgement = "write_watch_stopped";
             dosbox_mcp_v2_writes.clear();
         }
+        else if (event.kind == "mouse_set") {
+            DOSBoxMCPMouseSet(event.mouse_x, event.mouse_y, event.mouse_buttons);
+            event.acknowledgement = "mouse_applied";
+            event.observation = DOSBoxMCPV2MouseState();
+        }
         else if (event.kind == "trace_mark") event.acknowledgement = "trace_mark";
         else event.acknowledgement = "ignored_invalid_event";
         ++dosbox_mcp_v2_next;
@@ -787,6 +992,8 @@ void DOSBoxMCPV2VideoFrame(void) {
     ++dosbox_mcp_v2_frame;
     /* A loaded state can replace the normal SDL update continuation. The VGA
      * retrace remains authoritative and guarantees the post-restore pump. */
+    if (dosbox_mcp_v2_in_vga) return;
+    DOSBoxMCPV2PumpGuard guard;
     DOSBoxMCPV2Pump();
 }
 

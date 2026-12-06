@@ -195,7 +195,8 @@ static std::string DOSBoxMCPV2VideoObservation(size_t requested_bytes) {
         << ",\"raw_bytes\":" << raw_size << ",\"raw_hex\":\"";
     if (raw_size) out << DOSBoxMCPV2Hex(vga.mem.linear, raw_size);
     out << "\",\"dac_bits\":" << (unsigned int)vga.dac.bits << ",\"dac_hex\":\""
-        << DOSBoxMCPV2Hex(&palette[0], palette.size()) << "\"}";
+        << DOSBoxMCPV2Hex(&palette[0], palette.size())
+        << "\",\"attr_dac_hex\":\"" << DOSBoxMCPV2Hex(vga.dac.combine, 16) << "\"}";
     return out.str();
 }
 

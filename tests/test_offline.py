@@ -584,3 +584,12 @@ def test_a_denial_explains_ptrace_scope_rather_than_printing_eperm(monkeypatch):
 
     # Anything that is not a permission problem is reported as what it is.
     assert "denied" not in str(linux._denied(99, 3, "reading memory"))
+
+
+def test_sixteen_colour_png_uses_attribute_mapping():
+    # Colour 1 is mapped by the attribute controller to DAC entry 9, which is red.
+    palette = bytearray(768)
+    palette[9 * 3] = 63
+    attr = bytes([0, 9] + list(range(2, 16)))
+    decoded = {"kind": "indexed", "pixels": bytes([1] * 64), "palette": bytes(palette), "width": 8, "height": 8, "bpp": 4, "attr_dac": attr}
+    assert vga.companion_png(decoded) == vga.png(bytes([9] * 64), bytes(palette), 8, 8)

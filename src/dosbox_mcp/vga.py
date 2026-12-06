@@ -581,6 +581,11 @@ def decode_companion_snapshot(snapshot: dict[str, object]) -> dict[str, object]:
     else:
         raise VgaError(f"unsupported companion video layout {layout!r}")
     result = {"kind": kind, "pixels": decoded, "palette": palette, "raw": raw, "width": width, "height": height, "bpp": bpp, "layout": layout}
+    attr_dac = bytes.fromhex(str(snapshot.get("attr_dac_hex", "")))
+    if len(attr_dac) == 16:
+        # The attribute controller's current mapping of the 16 colours to DAC entries
+        # (palette registers, colour select, mode control), as the screen shows them.
+        result["attr_dac"] = attr_dac
     if layout == "text_plane_interleaved":
         result.update({"columns": columns, "rows": rows, "font_height": font_height, "char9dot": bool(snapshot.get("char9dot", False)), "text_cell_stride": cell_stride, "font_plane": raw[2::4], "font_plane_source": "raw VGA plane 2 at the acknowledged frame"})
     return result
@@ -593,12 +598,18 @@ TEXT_DAC_INDEX = (0, 1, 2, 3, 4, 5, 20, 7, 56, 57, 58, 59, 60, 61, 62, 63)
 def companion_png(decoded: dict[str, object]) -> bytes:
     """A viewable PNG of a decoded companion snapshot: indexed pages and text modes.
 
-    Text is drawn with the guest's own font out of plane 2, eight pixels per
-    cell, in the default attribute-to-DAC colour mapping.
+    Sixteen-colour pages and text go through the attribute controller's
+    colour mapping, as the screen shows them (the power-on mapping when the
+    snapshot does not carry it).  Text is drawn with the guest's own font out
+    of plane 2, eight pixels per cell.
     """
     palette = bytes(value & 0x3F for value in decoded["palette"])  # type: ignore[union-attr]
+    attr_dac = decoded.get("attr_dac") or bytes(TEXT_DAC_INDEX)
     if decoded["kind"] == "indexed":
-        return png(bytes(decoded["pixels"]), palette, int(decoded["width"]), int(decoded["height"]))  # type: ignore[arg-type]
+        pixels = bytes(decoded["pixels"])  # type: ignore[arg-type]
+        if int(decoded.get("bpp", 8)) == 4:  # type: ignore[arg-type]
+            pixels = pixels.translate(bytes(attr_dac[index & 15] for index in range(256)))  # type: ignore[index]
+        return png(pixels, palette, int(decoded["width"]), int(decoded["height"]))  # type: ignore[arg-type]
     if decoded["kind"] != "text":
         raise VgaError("only indexed and text snapshots can be drawn; capture the raw snapshot instead")
     cells = decoded["pixels"]
@@ -610,8 +621,8 @@ def companion_png(decoded: dict[str, object]) -> bytes:
     for y, row in enumerate(cells):  # type: ignore[arg-type]
         for x, cell in enumerate(row):
             glyph = font[cell["character"] * 32 : cell["character"] * 32 + font_height]  # type: ignore[index]
-            ink = TEXT_DAC_INDEX[cell["foreground"]]
-            paper = TEXT_DAC_INDEX[cell["background"]]
+            ink = attr_dac[cell["foreground"]]  # type: ignore[index]
+            paper = attr_dac[cell["background"]]  # type: ignore[index]
             for line, bits in enumerate(glyph):
                 base = (y * font_height + line) * width + x * 8
                 for bit in range(8):

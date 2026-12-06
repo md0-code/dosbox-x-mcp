@@ -1,6 +1,6 @@
 [project]
 name = "dosbox-x-mcp"
-version = "0.3.0"
+version = "0.3.1"
 description = "MCP server for driving a DOSBox-X guest headlessly: guest memory, exact frames, live instrumentation. A general DOS reverse-engineering aid."
 readme = "README.md"
 requires-python = ">=3.11"

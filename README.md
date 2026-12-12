@@ -59,7 +59,7 @@ Nothing here involves the host's input queue or screen.
 ## Install
 
 ```bash
-pip install "dosbox-x-mcp[all] @ git+https://github.com/md0-code/dosbox-x-mcp"
+pip install "dosbox-x-mcp[all] @ git+https://github.com/md0-code/DOSBoxXMCP"
 ```
 
 The extras are all optional, and named for what they buy:
